@@ -18,7 +18,7 @@ from openai import OpenAI
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-DATA_PATH = os.getenv("DATA_PATH", "./df.csv")
+DATA_PATH = os.getenv("DATA_PATH", "./data/df.csv")
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
 if not OPENROUTER_API_KEY:
     raise ValueError("Не задана переменная окружения OPENAI_API_KEY")
@@ -30,7 +30,11 @@ http_client = httpx.Client(verify=False)
 client = OpenAI(
     base_url="https://openrouter.ai/api/v1",
     api_key=OPENROUTER_API_KEY,
-    http_client=http_client
+    http_client=http_client,
+    default_headers={
+        "HTTP-Referer": "http://localhost:8000",
+        "X-OpenRouter-Title": "Course Assistant"
+    }
 )
 
 
@@ -167,28 +171,30 @@ def filter_courses_by_intent(courses: List[Dict], intent: Intent) -> List[Dict]:
     return filtered
 
 
-def extract_intent(user_message: str) -> Intent:
-    system_prompt = (
-        """
-        Ты — анализатор намерений. Из сообщения пользователя извлеки параметры для фильтрации курсов.
-        Верни ТОЛЬКО JSON (без пояснений, без markdown) в формате:
-        {"topic": string|null, "max_price": number|null, "min_price": number|null, "difficulty": "easy"|"hard"|null}
-        
-        Правила:
-        - topic: ключевая тема курса (например: 'акции', 'облигации', 'портфель', 'инвестиции', 'криптовалюты'). Если тема не указана — null.
-        - max_price: максимальная цена в рублях. Ищи фразы: 'подешевле', 'до N рублей', 'не дороже N', 'бюджет N', 'дешёвые'. Если пользователь просит подешевле, но не называет сумму, установи max_price = 20000 (разумный лимит для дешёвых курсов).
-        - min_price: минимальная цена в рублях. Фразы: 'от N рублей', 'дороже N'.
-        - difficulty: 'easy' для слов 'новичок', 'начинающий', 'легкий', 'базовый'; 'hard' для 'продвинутый', 'сложный', 'эксперт'. Иначе null.
-        
-        Примеры:
-        Пользователь: "подешевле" → {"topic": null, "max_price": 20000, "min_price": null, "difficulty": null}
-        Пользователь: "курсы по акциям до 30000" → {"topic": "акции", "max_price": 30000, "min_price": null, "difficulty": null}
-        Пользователь: "что-то для новичков не дороже 15000" → {"topic": null, "max_price": 15000, "min_price": null, "difficulty": "easy"}
-        Пользователь: "дорогие продвинутые курсы от 50000" → {"topic": null, "max_price": null, "min_price": 50000, "difficulty": "hard"}
-        
-        Сообщение пользователя:
-        """
-    )
+def extract_intent(user_message: str, median_price: float) -> Intent:
+    # Динамический лимит для "подешевле" – 70% от медианы
+    cheap_limit = int(median_price * 0.7) if median_price else 20000
+
+    system_prompt = f"""
+Ты — анализатор намерений. Из сообщения пользователя извлеки параметры для фильтрации курсов.
+Верни ТОЛЬКО JSON (без пояснений, без markdown) в формате:
+{{"topic": string|null, "max_price": number|null, "min_price": number|null, "difficulty": "easy"|"hard"|null}}
+
+Правила:
+- topic: тема курса ('акции', 'облигации', 'портфель', 'инвестиции', 'криптовалюты', 'децентрализованные финансы', 'DeFi').
+- max_price: максимальная цена в рублях.
+   * Если пользователь просит 'подешевле', 'дешёвые', 'эконом' без суммы, установи max_price = {cheap_limit}.
+   * Если явно сказано 'до X', 'не дороже X' — ставь X.
+- min_price: минимальная цена ('от X', 'дороже X').
+- difficulty: 'easy' для 'новичок','начинающий','легкий','базовый'; 'hard' для 'продвинутый','сложный','эксперт'.
+
+Примеры:
+Пользователь: "подешевле" → {{"topic": null, "max_price": {cheap_limit}, "min_price": null, "difficulty": null}}
+Пользователь: "курсы по акциям до 30000" → {{"topic": "акции", "max_price": 30000, "min_price": null, "difficulty": null}}
+Пользователь: "что-то для новичков не дороже 15000" → {{"topic": null, "max_price": 15000, "min_price": null, "difficulty": "easy"}}
+
+Сообщение пользователя:
+"""
     try:
         response = client.chat.completions.create(
             model="google/gemini-2.5-flash-lite",
@@ -196,10 +202,16 @@ def extract_intent(user_message: str) -> Intent:
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_message}
             ],
-            temperature=0.7,
-            response_format={"type": "json_object"}
+            temperature=0,  # для извлечения intent лучше 0
         )
-        data = json.loads(response.choices[0].message.content)
+        content = response.choices[0].message.content.strip()
+        # Очистка от возможных markdown-тегов
+        if content.startswith("```json"):
+            content = content[7:]
+        if content.endswith("```"):
+            content = content[:-3]
+        data = json.loads(content)
+        logger.info(f"Intent extracted: {data}")  # ← добавлено логирование
         return Intent(
             topic=data.get("topic"),
             max_price=float(data["max_price"]) if data.get("max_price") is not None else None,
@@ -207,10 +219,8 @@ def extract_intent(user_message: str) -> Intent:
             difficulty=data.get("difficulty")
         )
     except Exception as e:
-        logger.error(f"Ошибка вызова LLM: {type(e).__name__}: {e}")
-        if hasattr(e, 'response'):
-            logger.error(f"Ответ сервера: {e.response.text if e.response else 'нет'}")
-        return Intent()  # или fallback-ответ
+        logger.warning(f"Ошибка извлечения intent: {e}")  # ← уровень warning
+        return Intent()
 
 
 
@@ -224,12 +234,16 @@ def generate_assistant_response(user_id: int, user_message: str, recommended_cou
     courses_text = "\n".join(
         [f"- {c['name']} (цена: {c['final_price']:.2f} руб., релевантность: {c['probability']}%)" for c in
          courses_for_prompt])
-    if not recommended_courses:
-        courses_text += "\n(Это резервные курсы, так как по запросу ничего не найдено)"
+    if no_results:
+        extra_instruction = "По вашему запросу не найдено подходящих курсов. Вот самые популярные курсы (топ-10) — возможно, они вас заинтересуют."
+    else:
+        extra_instruction = "Вот курсы, подходящие под ваш запрос (отсортированы по релевантности)."
+
     system_prompt = (
-        "Ты — дружелюбный ассистент по подбору курсов. "
-        f"У пользователя есть следующие курсы (уже отфильтрованы под его запрос, если он что-то просил):\n{courses_text}\n"
-        "Отвечай на русском, кратко, предлагай эти курсы. Учитывай историю диалога. Не выдумывай курсы."
+        "Ты — дружелюбный ассистент по подбору курсов.\n"
+        f"{extra_instruction}\n\n"
+        f"Список курсов:\n{courses_text}\n\n"
+        "Отвечай на русском, кратко, предлагай эти курсы. Учитывай историю диалога. Не выдумывай курсы, которых нет в списке."
     )
     messages = [{"role": "system", "content": system_prompt}]
     last_history = history[-5:] if len(history) > 5 else history
@@ -239,7 +253,7 @@ def generate_assistant_response(user_id: int, user_message: str, recommended_cou
             model="google/gemini-2.5-flash-lite",
             messages=messages,
             temperature=0.7,
-            max_tokens=300
+            max_tokens=600
         )
         return response.choices[0].message.content
     except Exception as e:
@@ -290,17 +304,21 @@ async def chat(request: ChatRequest):
 
     context_store[user_id].append({"role": "user", "content": user_text})
 
-    intent = extract_intent(user_text)
     all_courses = user_data[user_id]
+    # Вычисляем медианную цену всех курсов пользователя
+    prices = [c["final_price"] for c in all_courses]
+    median_price = median(prices) if prices else 10000
+    intent = extract_intent(user_text, median_price)  # передаём медиану
+
     filtered = filter_courses_by_intent(all_courses, intent)
-    recommended = sorted(filtered, key=lambda x: x["probability"], reverse=True)[:] if filtered else []
+    recommended = sorted(filtered, key=lambda x: x["probability"], reverse=True) if filtered else []
     fallback = get_top_courses(all_courses, 3)
 
     assistant_reply = generate_assistant_response(user_id, user_text, recommended, fallback)
     context_store[user_id].append({"role": "assistant", "content": assistant_reply})
 
     recommendations_to_show = recommended if recommended else fallback
-    return ChatResponse(reply=assistant_reply, recommendations=recommendations_to_show)
+    return ChatResponse(reply=assistant_reply, recommendations=recommendations_to_show[:3])
 
 
 @app.get("/history/{user_id}")

@@ -1,0 +1,13 @@
+version: '3.8'
+
+services:
+  app:
+    build: .
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./data:/data           # Монтирование локальной папки data с файлом df.csv
+    environment:
+      - OPENROUTER_API_KEY=${OPENROUTER_API_KEY}   # Передаётся из .env файла
+      - DATA_PATH=${DATA_PATH:-/data/df.csv}
+    restart: unless-stopped
