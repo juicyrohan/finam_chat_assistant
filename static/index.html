@@ -1,0 +1,40 @@
+<!-- static/index.html -->
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Ассистент по курсам</title>
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+    <div class="app-container">
+        <!-- Блок авторизации / старта -->
+        <div id="auth-section" class="auth-section">
+            <h2>Введите ID пользователя</h2>
+            <div class="auth-form">
+                <input type="number" id="user-id" placeholder="Например, 123" min="1" step="1">
+                <button id="start-btn">Начать диалог</button>
+            </div>
+            <div id="auth-error" class="error-message"></div>
+        </div>
+
+        <!-- Основной чат (изначально скрыт) -->
+        <div id="chat-section" class="chat-section hidden">
+            <div class="chat-header">
+                <h3>Чат с ассистентом</h3>
+                <button id="reset-btn" class="reset-button" title="Начать с другим пользователем">↻</button>
+            </div>
+            <div id="chat-history" class="chat-history">
+                <!-- Сообщения будут добавляться динамически -->
+            </div>
+            <div class="chat-input-area">
+                <input type="text" id="message-input" placeholder="Введите сообщение..." autocomplete="off">
+                <button id="send-btn">Отправить</button>
+            </div>
+        </div>
+    </div>
+
+    <script src="/static/script.js"></script>
+</body>
+</html>
