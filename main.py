@@ -14,6 +14,31 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from openai import OpenAI
 
+# Синонимы для тем (регистронезависимый поиск)
+TOPIC_SYNONYMS = {
+    "крипта": ["криптовалют", "крипто", "биткоин", "эфир", "цифровые валюты", "defi", "децентрализованные финансы"],
+    "недвижимость": ["недвижка", "жильё", "квартира", "дом", "недвижим"],
+    "акции": ["акция", "equity", "фондовый рынок", "ценные бумаги", "торговля акциями"],
+    "облигации": ["облигация", "бонд", "долговой рынок", "надёжный доход"],
+    "инвестиции": ["инвестирование", "портфель", "вложения", "капитал"],
+    "фьючерсы": ["фьючерс", "фьюч", "дериватив", "опционы", "производные"],   # новая строка
+}
+
+# Нормализация тем (синонимы -> каноническое название)
+CANONICAL_TOPICS = {
+    "крипта": "криптовалюты",
+    "криптовалюты": "криптовалюты",
+    "defi": "криптовалюты",
+    "децентрализованные финансы": "криптовалюты",
+    "недвижка": "недвижимость",
+    "жильё": "недвижимость",
+    "недвижимость": "недвижимость",
+    "фьюч": "фьючерсы",
+    "фьючерсы": "фьючерсы",
+    "акции": "акции",
+    "облигации": "облигации",
+}
+
 # ---------- Конфигурация ----------
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -21,7 +46,7 @@ logger = logging.getLogger(__name__)
 DATA_PATH = os.getenv("DATA_PATH", "./data/df.csv")
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
 if not OPENROUTER_API_KEY:
-    raise ValueError("Не задана переменная окружения OPENAI_API_KEY")
+    raise ValueError("Не задана переменная окружения OPENROUTER_API_KEY")
 
 # ---------- Настройка HTTP-клиента для корпоративной сети (прокси + отключение SSL) ----------
 
@@ -40,7 +65,7 @@ client = OpenAI(
 
 # Глобальные структуры
 user_data: Dict[int, List[Dict]] = {}
-context_store: Dict[int, List[Dict[str, str]]] = {}
+context_store: Dict[int, Dict] = {}  # {user_id: {"messages": list, "intent": dict}}
 
 
 # ---------- Загрузка данных с адаптацией под реальный CSV ----------
@@ -94,7 +119,8 @@ def load_courses_data(csv_path: str) -> Dict[int, List[Dict]]:
                         "description": row[col_map['description']],
                         "probability": probability,
                         "price": price,
-                        "final_price": price * (1 - discount / 100)
+                        "final_price": price * (1 - discount / 100),
+                        "discount": discount
                     }
                     user_courses.setdefault(user_id, []).append(course)
                 except (ValueError, KeyError) as e:
@@ -151,50 +177,157 @@ class Intent(BaseModel):
 def get_top_courses(courses: List[Dict], n: int = 3) -> List[Dict]:
     return sorted(courses, key=lambda x: x["probability"], reverse=True)[:n]
 
-def filter_courses_by_intent(courses: List[Dict], intent: Intent) -> List[Dict]:
+def filter_courses_by_intent(courses: List[Dict], intent: dict) -> List[Dict]:
     filtered = courses[:]
-    if intent.topic:
-        topic_lower = intent.topic.lower()
-        filtered = [c for c in filtered if topic_lower in c["name"].lower() or topic_lower in c["description"].lower()]
-    if intent.max_price is not None:
-        filtered = [c for c in filtered if c["final_price"] <= intent.max_price]
-    if intent.min_price is not None:
-        filtered = [c for c in filtered if c["final_price"] >= intent.min_price]
-    if intent.difficulty:
-        difficulty_keywords = {
-            "easy": ["новичок", "начинающий", "базовый", "с нуля", "легкий", "入门"],
-            "hard": ["продвинутый", "эксперт", "сложный", "профессиональный", "углубленный"]
-        }
-        keywords = difficulty_keywords.get(intent.difficulty, [])
-        if keywords:
-            filtered = [c for c in filtered if any(kw in c["name"].lower() or kw in c["description"].lower() for kw in keywords)]
+    if intent.get("topic"):
+        topic_lower = intent["topic"].lower()
+        keywords = [topic_lower] + TOPIC_SYNONYMS.get(topic_lower, [])
+        filtered = [
+            c for c in filtered
+            if any(kw in c["name"].lower() or kw in c["description"].lower() for kw in keywords)
+        ]
+    # Если ignore_price = true, не применяем ценовые фильтры
+    if not intent.get("ignore_price"):
+        if intent.get("max_price") is not None:
+            filtered = [c for c in filtered if c["final_price"] <= intent["max_price"]]
+        if intent.get("min_price") is not None:
+            filtered = [c for c in filtered if c["final_price"] >= intent["min_price"]]
     return filtered
 
 
-def extract_intent(user_message: str, median_price: float) -> Intent:
-    # Динамический лимит для "подешевле" – 70% от медианы
-    cheap_limit = int(median_price * 0.7) if median_price else 20000
+def score_course_by_rank(course: dict, intent: dict, filtered_courses: list) -> float:
+    """
+    Ранжирование по порядку (рангам) внутри отфильтрованного списка.
+    Чем меньше ранг (1 = лучший), тем выше итоговый скор (преобразуем в обратную величину).
+    """
+    if not filtered_courses:
+        return 0.0
 
-    system_prompt = f"""
-Ты — анализатор намерений. Из сообщения пользователя извлеки параметры для фильтрации курсов.
-Верни ТОЛЬКО JSON (без пояснений, без markdown) в формате:
-{{"topic": string|null, "max_price": number|null, "min_price": number|null, "difficulty": "easy"|"hard"|null}}
+    # Сортируем курсы по probability, цене, скидке отдельно
+    sorted_by_prob = sorted(filtered_courses, key=lambda x: x["probability"], reverse=True)
+    sorted_by_price = sorted(filtered_courses, key=lambda x: x["final_price"])
+    sorted_by_discount = sorted(filtered_courses, key=lambda x: x.get("discount", 0), reverse=True)
 
-Правила:
-- topic: тема курса ('акции', 'облигации', 'портфель', 'инвестиции', 'криптовалюты', 'децентрализованные финансы', 'DeFi').
-- max_price: максимальная цена в рублях.
-   * Если пользователь просит 'подешевле', 'дешёвые', 'эконом' без суммы, установи max_price = {cheap_limit}.
-   * Если явно сказано 'до X', 'не дороже X' — ставь X.
-- min_price: минимальная цена ('от X', 'дороже X').
-- difficulty: 'easy' для 'новичок','начинающий','легкий','базовый'; 'hard' для 'продвинутый','сложный','эксперт'.
+    # Находим ранг текущего курса в каждой сортировке (1-based)
+    rank_prob = sorted_by_prob.index(course) + 1
+    rank_price = sorted_by_price.index(course) + 1
+    rank_discount = sorted_by_discount.index(course) + 1
 
-Примеры:
-Пользователь: "подешевле" → {{"topic": null, "max_price": {cheap_limit}, "min_price": null, "difficulty": null}}
-Пользователь: "курсы по акциям до 30000" → {{"topic": "акции", "max_price": 30000, "min_price": null, "difficulty": null}}
-Пользователь: "что-то для новичков не дороже 15000" → {{"topic": null, "max_price": 15000, "min_price": null, "difficulty": "easy"}}
+    N = len(filtered_courses)
+    # Преобразуем ранг в "балл" от 1 (лучший) до 0 (худший)
+    score_prob = 1 - (rank_prob - 1) / N
+    score_price = 1 - (rank_price - 1) / N  # чем дешевле, тем выше балл
+    score_discount = 1 - (rank_discount - 1) / N
 
-Сообщение пользователя:
-"""
+    w_prob = 0.5
+    w_price = 0.3
+    w_discount = 0.2
+    if intent.get("max_price") is not None:
+        w_price = 0.6
+        w_prob = 0.2
+        w_discount = 0.2
+
+    return w_prob * score_prob + w_price * score_price + w_discount * score_discount
+
+def calculate_median_price(courses: List[Dict]) -> float:
+    """Вычисляет медианную цену курсов пользователя (final_price)."""
+    prices = [c["final_price"] for c in courses]
+    if not prices:
+        return 5000.0  # значение по умолчанию
+    sorted_prices = sorted(prices)
+    n = len(sorted_prices)
+    if n % 2 == 0:
+        return (sorted_prices[n // 2 - 1] + sorted_prices[n // 2]) / 2
+    else:
+        return sorted_prices[n // 2]
+
+
+
+def update_intent_context(current_intent: dict, new_intent: dict, user_courses: list) -> dict:
+    """Обновляет текущий intent на основе нового извлечённого."""
+    updated = current_intent.copy()
+
+    # 1. Обновление topic (замена, если указан)
+    if new_intent.get("topic") is not None:
+        raw_topic = new_intent["topic"]
+        updated["topic"] = CANONICAL_TOPICS.get(raw_topic, raw_topic)
+
+    # 2. Обновление min_price (только увеличение)
+    if new_intent.get("min_price") is not None:
+        old_min = updated.get("min_price", 0)
+        updated["min_price"] = max(old_min, new_intent["min_price"])
+
+    # 3. Обработка max_price и relative_price_reduction
+    if new_intent.get("relative_price_reduction"):
+        # Пользователь сказал "подешевле" без цифры
+        if updated.get("max_price") is None:
+            median_price = calculate_median_price(user_courses)
+            updated["max_price"] = median_price * 0.7
+            updated["last_reduction_step"] = 0.7
+        else:
+            # Уменьшаем текущий max_price на 20% (коэффициент 0.8)
+            updated["max_price"] = updated["max_price"] * 0.8
+            if updated["max_price"] < 100:
+                updated["max_price"] = 100
+            updated["last_reduction_step"] = updated.get("last_reduction_step", 0.7) * 0.8
+    elif new_intent.get("max_price") is not None:
+        # Абсолютное значение
+        if updated.get("max_price") is None:
+            updated["max_price"] = new_intent["max_price"]
+        else:
+            updated["max_price"] = min(updated["max_price"], new_intent["max_price"])
+        updated["last_reduction_step"] = None
+
+    # 4. Сброс фильтров
+    if new_intent.get("reset_filters"):
+        updated = {"topic": None, "max_price": None, "min_price": None, "last_reduction_step": None}
+
+    # Сброс только цены (сохраняем тему)
+    if new_intent.get("reset_price"):
+        updated["max_price"] = None
+        updated["min_price"] = None
+        updated["last_reduction_step"] = None
+
+    # Временный флаг ignore_price (не сохраняется в постоянный intent, только для текущего запроса)
+    if new_intent.get("ignore_price"):
+        updated["ignore_price"] = True
+    else:
+        updated.pop("ignore_price", None)  # удаляем, если был
+
+    return updated
+
+def extract_intent(user_message: str) -> dict:
+    """Извлекает intent из сообщения (без difficulty)."""
+    system_prompt = """
+    Ты — анализатор намерений. Из сообщения пользователя извлеки параметры для фильтрации курсов. Верни ТОЛЬКО JSON в формате:
+    {
+      "topic": string|null,
+      "max_price": number|null,
+      "min_price": number|null,
+      "relative_price_reduction": boolean,
+      "reset_filters": boolean,
+      "reset_price": boolean,
+      "ignore_price": boolean
+    }
+
+    Правила:
+    - relative_price_reduction = true, если пользователь просит "подешевле", "дешевле", "снизь цену", "ещё дешевле" БЕЗ указания суммы.
+    - max_price = число, если называет цену ("дешевле 2000", "не дороже 1500").
+    - min_price = число, если "дороже 1000", "от 500".
+    - reset_filters = true, если "сбрось", "забудь про цену", "покажи все курсы" (сбрасывает всё). Также если пользователь отвечает "да", "ага", "конечно" на предложение сбросить фильтры (контекст берётся из предыдущего сообщения ассистента).
+    - reset_price = true, если "неважно по цене", "любая цена", "игнорируй цену", "без ограничения по цене" (сбрасывает только max/min price, тему оставляет).
+    - ignore_price = true, если пользователь спрашивает "самый дорогой", "самый дешёвый", "максимальная цена", "какой курс дороже всех", "какой самый дорогой" и т.п. (временно игнорировать ценовой фильтр для ответа на этот вопрос).
+
+    Примеры:
+    "хочу курс по акциям" → {"topic": "акции", "max_price": null, "min_price": null, "relative_price_reduction": false, "reset_filters": false, "reset_price": false, "ignore_price": false}
+    "подешевле" → {"topic": null, "max_price": null, "min_price": null, "relative_price_reduction": true, "reset_filters": false, "reset_price": false, "ignore_price": false}
+    "ещё дешевле" → {"topic": null, "max_price": null, "min_price": null, "relative_price_reduction": true, "reset_filters": false, "reset_price": false, "ignore_price": false}
+    "дешевле 3000" → {"topic": null, "max_price": 3000, "min_price": null, "relative_price_reduction": false, "reset_filters": false, "reset_price": false, "ignore_price": false}
+    "сбрось фильтры" → {"topic": null, "max_price": null, "min_price": null, "relative_price_reduction": false, "reset_filters": true, "reset_price": false, "ignore_price": false}
+    "неважно по цене" → {"topic": null, "max_price": null, "min_price": null, "relative_price_reduction": false, "reset_filters": false, "reset_price": true, "ignore_price": false}
+    "самый дорогой курс" → {"topic": null, "max_price": null, "min_price": null, "relative_price_reduction": false, "reset_filters": false, "reset_price": false, "ignore_price": true}
+    "какой самый дешёвый" → {"topic": null, "max_price": null, "min_price": null, "relative_price_reduction": false, "reset_filters": false, "reset_price": false, "ignore_price": true}
+    """
     try:
         response = client.chat.completions.create(
             model="google/gemini-2.5-flash-lite",
@@ -202,49 +335,68 @@ def extract_intent(user_message: str, median_price: float) -> Intent:
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_message}
             ],
-            temperature=0,  # для извлечения intent лучше 0
+            temperature=0,
         )
         content = response.choices[0].message.content.strip()
-        # Очистка от возможных markdown-тегов
+        # Очистка от markdown
         if content.startswith("```json"):
             content = content[7:]
         if content.endswith("```"):
             content = content[:-3]
         data = json.loads(content)
-        logger.info(f"Intent extracted: {data}")  # ← добавлено логирование
-        return Intent(
-            topic=data.get("topic"),
-            max_price=float(data["max_price"]) if data.get("max_price") is not None else None,
-            min_price=float(data["min_price"]) if data.get("min_price") is not None else None,
-            difficulty=data.get("difficulty")
-        )
+        logger.info(f"Intent extracted: {data}")
+        return data
     except Exception as e:
-        logger.warning(f"Ошибка извлечения intent: {e}")  # ← уровень warning
-        return Intent()
-
-
+        logger.warning(f"Ошибка извлечения intent: {e}")
+        return  {
+            "topic": None,
+            "max_price": None,
+            "min_price": None,
+            "relative_price_reduction": False,
+            "reset_filters": False,
+            "reset_price": False,
+            "ignore_price": False
+        }
 
 
 def generate_assistant_response(user_id: int, user_message: str, recommended_courses: List[Dict],
-                                fallback_courses: List[Dict]) -> str:
-    history = context_store.get(user_id, [])
+                                current_intent: dict, ignore_price: bool = False) -> str:
+    history = context_store[user_id]["messages"]
     no_results = (len(recommended_courses) == 0)
+    # Формируем строку с активными фильтрами
+    filters_text = ""
+    if current_intent.get("topic"):
+        filters_text += f"Тема: {current_intent['topic']}. "
+    if current_intent.get("max_price") is not None:
+        filters_text += f"Цена не выше {current_intent['max_price']:.0f} руб. "
+    if current_intent.get("min_price") is not None:
+        filters_text += f"Цена не ниже {current_intent['min_price']:.0f} руб. "
+    if not filters_text:
+        filters_text = "Активных фильтров нет."
+    if ignore_price or current_intent.get("ignore_price"):
+        filters_text += " (Временно игнорируем цену, так как вы спросили о крайних значениях). "
 
-    courses_for_prompt = recommended_courses if recommended_courses else fallback_courses
-    courses_text = "\n".join(
-        [f"- {c['name']} (цена: {c['final_price']:.2f} руб., релевантность: {c['probability']}%)" for c in
-         courses_for_prompt])
     if no_results:
-        extra_instruction = "По вашему запросу не найдено подходящих курсов. Вот самые популярные курсы (топ-10) — возможно, они вас заинтересуют."
+        system_prompt = (
+            "Ты — дружелюбный ассистент по подбору курсов.\n"
+            f"Активные фильтры: {filters_text}\n\n"
+            "По вашему запросу ничего не найдено. Предложи пользователю сбросить фильтры или изменить запрос.\n"
+            "Не выдумывай курсы. Отвечай вежливо на русском, кратко."
+        )
     else:
-        extra_instruction = "Вот курсы, подходящие под ваш запрос (отсортированы по релевантности)."
+        courses_text = "\n".join(
+            [f"- {c['name']} (цена: {c['final_price']:.2f} руб., релевантность: {c['probability']}%)"
+             for c in recommended_courses[:10]]
+        )
+        system_prompt = (
+            "Ты — дружелюбный ассистент по подбору курсов.\n"
+            f"Активные фильтры: {filters_text}\n\n"
+            "ТЫ ОБЯЗАН ИСПОЛЬЗОВАТЬ ТОЛЬКО КУРСЫ ИЗ ПРИВЕДЁННОГО НИЖЕ СПИСКА. НЕ ВЫДУМЫВАЙ ДРУГИЕ КУРСЫ.\n"
+            "ТЫ НЕ ДОЛЖЕН самостоятельно сбрасывать фильтры, если пользователь явно не сказал 'сбрось фильтры' или 'неважно по цене'.\n"
+            f"Список курсов:\n{courses_text}\n\n"
+            "Отвечай на русском, кратко."
+        )
 
-    system_prompt = (
-        "Ты — дружелюбный ассистент по подбору курсов.\n"
-        f"{extra_instruction}\n\n"
-        f"Список курсов:\n{courses_text}\n\n"
-        "Отвечай на русском, кратко, предлагай эти курсы. Учитывай историю диалога. Не выдумывай курсы, которых нет в списке."
-    )
     messages = [{"role": "system", "content": system_prompt}]
     last_history = history[-5:] if len(history) > 5 else history
     messages.extend(last_history)
@@ -253,15 +405,18 @@ def generate_assistant_response(user_id: int, user_message: str, recommended_cou
             model="google/gemini-2.5-flash-lite",
             messages=messages,
             temperature=0.7,
-            max_tokens=600
+            max_tokens=500
         )
         return response.choices[0].message.content
     except Exception as e:
         logger.error(f"Ошибка генерации ответа: {e}")
-        fallback_reply = "Извините, произошла техническая ошибка. Вот рекомендованные курсы:\n"
-        for c in courses_for_prompt:
-            fallback_reply += f"- {c['name']} – {c['final_price']:.2f} руб.\n"
-        return fallback_reply
+        if no_results:
+            return "Извините, произошла ошибка. Попробуйте сбросить фильтры командой 'сбрось фильтры'."
+        else:
+            fallback_reply = "Извините, произошла техническая ошибка. Вот рекомендованные курсы:\n"
+            for c in recommended_courses[:5]:
+                fallback_reply += f"- {c['name']} – {c['final_price']:.2f} руб.\n"
+            return fallback_reply
 
 
 # ---------- Эндпоинты ----------
@@ -273,12 +428,20 @@ app.mount("/static", StaticFiles(directory="static"), name="static")
 async def get_index():
     return FileResponse("static/index.html")
 
-
 @app.post("/start")
 async def start_dialog(user_id: int = Query(...)):
     if user_id not in user_data:
         raise HTTPException(status_code=404, detail="Пользователь не найден")
-    context_store[user_id] = []
+    # Новая структура: словарь с messages и intent
+    context_store[user_id] = {
+        "messages": [],
+        "intent": {
+            "topic": None,
+            "max_price": None,
+            "min_price": None,
+            "last_reduction_step": None
+        }
+    }
     top_courses = get_top_courses(user_data[user_id], 3)
     greeting = "Привет! Я помогу подобрать курсы.\n"
     if top_courses:
@@ -287,7 +450,8 @@ async def start_dialog(user_id: int = Query(...)):
             greeting += f"{idx}. {c['name']} – {c['final_price']:.2f} руб.\n"
     else:
         greeting += "К сожалению, для вас пока нет курсов."
-    context_store[user_id].append({"role": "assistant", "content": greeting})
+    # Добавляем сообщение ассистента в messages
+    context_store[user_id]["messages"].append({"role": "assistant", "content": greeting})
     return {"reply": greeting}
 
 
@@ -295,6 +459,11 @@ async def start_dialog(user_id: int = Query(...)):
 async def chat(request: ChatRequest):
     user_id = request.user_id
     user_text = request.text.strip()
+    # Проверяем, не спрашивает ли пользователь о крайних значениях (игнорируем цену)
+    ignore_price_keywords = ["самый дорогой", "самая дорогая", "максимальная цена", "дороже всего",
+                             "самый дешёвый", "самая дешёвая", "минимальная цена", "дешевле всего"]
+    ignore_price = any(kw in user_text.lower() for kw in ignore_price_keywords)
+
     if not user_text:
         raise HTTPException(status_code=400, detail="Текст не может быть пустым")
     if user_id not in user_data:
@@ -302,30 +471,54 @@ async def chat(request: ChatRequest):
     if user_id not in context_store:
         raise HTTPException(status_code=400, detail="Диалог не инициализирован. Вызовите /start")
 
-    context_store[user_id].append({"role": "user", "content": user_text})
+    # 1. Добавляем сообщение пользователя в историю
+    context_store[user_id]["messages"].append({"role": "user", "content": user_text})
 
+    # 2. Извлекаем новый intent из сообщения
+    new_intent = extract_intent(user_text)
+
+    # 3. Обновляем накопленный intent пользователя
+    current_intent = context_store[user_id].get("intent", {})
     all_courses = user_data[user_id]
-    # Вычисляем медианную цену всех курсов пользователя
-    prices = [c["final_price"] for c in all_courses]
-    median_price = median(prices) if prices else 10000
-    intent = extract_intent(user_text, median_price)  # передаём медиану
+    updated_intent = update_intent_context(current_intent, new_intent, all_courses)
+    if updated_intent.get("ignore_price"):
+        logger.info(f"Ignoring price filters for this request (user {user_id})")
+    context_store[user_id]["intent"] = updated_intent
+    logger.info(f"Updated intent for user {user_id}: {updated_intent}")
 
-    filtered = filter_courses_by_intent(all_courses, intent)
-    recommended = sorted(filtered, key=lambda x: x["probability"], reverse=True) if filtered else []
-    fallback = get_top_courses(all_courses, 3)
+    # 4. Фильтруем курсы по текущему intent
+    if ignore_price:
+        # Временно игнорируем цену (для вопросов о крайних значениях)
+        temp_intent = updated_intent.copy()
+        temp_intent["max_price"] = None
+        temp_intent["min_price"] = None
+        filtered = filter_courses_by_intent(all_courses, temp_intent)
+        logger.info(f"Ignoring price filters for user {user_id} (extreme value query)")
+    else:
+        filtered = filter_courses_by_intent(all_courses, updated_intent)
 
-    assistant_reply = generate_assistant_response(user_id, user_text, recommended, fallback)
-    context_store[user_id].append({"role": "assistant", "content": assistant_reply})
+    if filtered:
+        scored = [(c, score_course_by_rank(c, updated_intent, filtered)) for c in filtered]
+        scored.sort(key=lambda x: x[1], reverse=True)
+        recommended = [c for c, _ in scored]
+    else:
+        recommended = []   # Нет подходящих курсов – не подсовываем fallback
 
-    recommendations_to_show = recommended if recommended else fallback
-    return ChatResponse(reply=assistant_reply, recommendations=recommendations_to_show[:3])
+    logger.info(f"Filtered {len(filtered)} courses, recommended {len(recommended)} courses")
+
+    # 7. Генерация ответа ассистента с учётом активных фильтров
+    assistant_reply = generate_assistant_response(user_id, user_text, recommended, updated_intent, ignore_price)
+    context_store[user_id]["messages"].append({"role": "assistant", "content": assistant_reply})
+
+    # 8. Возвращаем рекомендации (все отранжированные)
+    return ChatResponse(reply=assistant_reply, recommendations=recommended[:3])  # топ-3 для фронта
 
 
 @app.get("/history/{user_id}")
 async def get_history(user_id: int):
     if user_id not in context_store:
         raise HTTPException(status_code=404, detail="История не найдена")
-    return {"history": context_store[user_id]}
+    return {"history": context_store[user_id]["messages"], "intent": context_store[user_id]["intent"]}
 
 
 if __name__ == "__main__":
