@@ -1,13 +1,13 @@
-version: '3.8'
-
 services:
   app:
     build: .
     ports:
       - "8000:8000"
     volumes:
-      - ./data:/data           # Монтирование локальной папки data с файлом df.csv
+      - ./data:/data
     environment:
-      - OPENROUTER_API_KEY=${OPENROUTER_API_KEY}   # Передаётся из .env файла
+      - OPENROUTER_API_KEY=${OPENROUTER_API_KEY}
       - DATA_PATH=${DATA_PATH:-/data/df.csv}
+      - LLM_MODEL=${LLM_MODEL:-gpt-4o-mini}
+      - LLM_BASE_URL=${LLM_BASE_URL:-https://api.openai.com/v1}
     restart: unless-stopped
