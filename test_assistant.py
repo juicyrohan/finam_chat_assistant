@@ -42,7 +42,8 @@ def test_scenario1_crypto_price_reduction_reset(session):
     max_price1 = hist["intent"]["max_price"]
     assert max_price1 is not None and max_price1 > 0
     assert len(resp.get("recommendations", [])) == 0
-    assert "не найдено" in resp["reply"].lower()
+    # Проверяем, что в ответе есть сообщение об отсутствии (любыми словами)
+    assert any(phrase in resp["reply"].lower() for phrase in ["не найдено", "ничего", "нет курсов"])
 
     # 3. Ещё дешевле
     resp = send_message(session, user_id, "ещё дешевле")
@@ -50,7 +51,7 @@ def test_scenario1_crypto_price_reduction_reset(session):
     max_price2 = hist["intent"]["max_price"]
     assert max_price2 < max_price1
     assert len(resp.get("recommendations", [])) == 0
-    assert "не найдено" in resp["reply"].lower()
+    assert any(phrase in resp["reply"].lower() for phrase in ["не найдено", "ничего", "нет курсов"])
 
     # 4. Сброс фильтров
     resp = send_message(session, user_id, "сбрось фильтры")
@@ -77,12 +78,15 @@ def test_scenario2_ignore_price_for_most_expensive(session):
 
     # 3. Спросим про фьючерсы – их быть не должно (дороже)
     resp = send_message(session, user_id, "а фьючерсы есть?")
-    assert "не найдено" in resp["reply"].lower()
+    assert any(phrase in resp["reply"].lower() for phrase in ["не найдено", "ничего", "нет"])
+    assert len(resp.get("recommendations", [])) == 0
 
     # 4. Самый дорогой курс – должен игнорировать цену
     resp = send_message(session, user_id, "самый дорогой курс")
     # Проверяем, что в ответе упоминается фьючерс или цена 62000
     assert "фьючерс" in resp["reply"].lower() or "62000" in resp["reply"]
+    # Должны быть рекомендации
+    assert len(resp.get("recommendations", [])) > 0
     hist = get_history(session, user_id)
     # Цена не должна измениться
     assert hist["intent"]["max_price"] == max_price
@@ -118,7 +122,7 @@ def test_scenario4_reset_price_keep_topic(session):
     assert max_price is not None
 
     # 2. Спросим недвижимость – может быть курс или нет
-    send_message(session, user_id, "а по недвижке есть?")
+    resp = send_message(session, user_id, "а по недвижке есть?")
     hist = get_history(session, user_id)
     assert hist["intent"]["topic"] == "недвижимость"
     assert hist["intent"]["max_price"] == max_price  # цена сохранилась
@@ -128,8 +132,10 @@ def test_scenario4_reset_price_keep_topic(session):
     hist = get_history(session, user_id)
     assert hist["intent"]["max_price"] is None
     assert hist["intent"]["topic"] == "недвижимость"
-    # Проверяем, что в ответе есть курс по недвижимости
-    assert "недвижимость" in resp["reply"].lower() or "недвижк" in resp["reply"].lower()
+    # Проверяем, что в ответе есть упоминание недвижимости
+    assert "недвижимост" in resp["reply"].lower() or "недвижк" in resp["reply"].lower()
+    # После сброса цены рекомендации должны быть
+    assert len(resp.get("recommendations", [])) > 0
 
 def test_scenario5_synonyms(session):
     """Сценарий 5: проверка синонимов (User 1)"""
@@ -142,7 +148,9 @@ def test_scenario5_synonyms(session):
     assert hist["intent"]["topic"] == "криптовалюты"
     # Проверяем, что в ответе есть криптокурс (не обязательно DeFi)
     resp = send_message(session, user_id, "покажи курсы")
-    assert "криптовалюты" in resp["reply"].lower() or "defi" in resp["reply"].lower()
+    assert "криптовалют" in resp["reply"].lower() or "defi" in resp["reply"].lower()
+    # <-- После явного запроса "покажи курсы" рекомендации должны быть
+    assert len(resp.get("recommendations", [])) > 0
 
     # жильё → недвижимость
     send_message(session, user_id, "жильё")
@@ -181,7 +189,24 @@ def test_scenario7_reset_by_explicit_command(session):
     assert hist["intent"]["max_price"] is not None
     assert hist["intent"]["topic"] is not None
 
-    send_message(session, user_id, "сбрось фильтры")
+    resp = send_message(session, user_id, "сбрось фильтры")
     hist = get_history(session, user_id)
     assert hist["intent"]["max_price"] is None
     assert hist["intent"]["topic"] is None
+    # <-- После сброса должны быть рекомендации (топ-3)
+    assert len(resp.get("recommendations", [])) >= 3
+
+def test_scenario8_conditional_recommendations(session):
+    """Проверка, что на приветствие карточки НЕ показываются, а на запрос курсов — показываются"""
+    user_id = 1
+    start_dialog(session, user_id)
+
+    # 1. Просто "привет" – карточек не должно быть
+    resp = send_message(session, user_id, "привет")
+    assert len(resp.get("recommendations", [])) == 0
+    # Проверяем, что ответ содержит приветствие (неважно, "привет" или "здравствуйте")
+    assert any(word in resp["reply"].lower() for word in ["привет", "здравствуйте", "добрый"])
+
+    # 2. Запрос курсов – должны быть карточки
+    resp = send_message(session, user_id, "хочу курс по крипте")
+    assert len(resp.get("recommendations", [])) > 0

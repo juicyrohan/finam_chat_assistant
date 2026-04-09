@@ -360,7 +360,10 @@ def extract_intent(user_message: str) -> dict:
 
 
 def generate_assistant_response(user_id: int, user_message: str, recommended_courses: List[Dict],
-                                current_intent: dict, ignore_price: bool = False) -> str:
+                                current_intent: dict, ignore_price: bool = False) -> tuple[str, bool]:
+    """
+    Возвращает (текст_ответа, show_recommendations)
+    """
     history = context_store[user_id]["messages"]
     no_results = (len(recommended_courses) == 0)
     # Формируем строку с активными фильтрами
@@ -376,25 +379,39 @@ def generate_assistant_response(user_id: int, user_message: str, recommended_cou
     if ignore_price or current_intent.get("ignore_price"):
         filters_text += " (Временно игнорируем цену, так как вы спросили о крайних значениях). "
 
+    # Базовый системный промпт (общий для обоих случаев)
+    base_prompt = (
+        "Ты — дружелюбный ассистент по подбору курсов.\n"
+        f"Активные фильтры: {filters_text}\n\n"
+        "Верни ответ строго в формате JSON:\n"
+        '{"reply": "текст ответа", "show_recommendations": boolean}\n\n'
+        "Правила для show_recommendations:\n"
+        "- true, если пользователь явно или по контексту запрашивает подбор курсов (например, 'хочу курс', 'покажи', 'подбери', 'что есть по...', 'посоветуй', уточняет цену/тему, спрашивает 'что ещё?', 'а есть ещё варианты?').\n"
+        "- false, если пользователь здоровается, благодарит, спрашивает 'как дела?', 'что ты умеешь?', просит подробнее рассказать о конкретном курсе без запроса других.\n\n"
+        "Примеры:\n"
+        'Пользователь: "привет" → {"reply": "Здравствуйте! Чем могу помочь?", "show_recommendations": false}\n'
+        'Пользователь: "хочу курс по акциям" → {"reply": "Вот курсы по акциям из вашей подборки:", "show_recommendations": true}\n'
+        'Пользователь: "подешевле" → {"reply": "Хорошо, вот курсы дешевле:", "show_recommendations": true}\n'
+        'Пользователь: "спасибо" → {"reply": "Пожалуйста! Обращайтесь.", "show_recommendations": false}\n'
+    )
+
     if no_results:
-        system_prompt = (
-            "Ты — дружелюбный ассистент по подбору курсов.\n"
-            f"Активные фильтры: {filters_text}\n\n"
-            "По вашему запросу ничего не найдено. Предложи пользователю сбросить фильтры или изменить запрос.\n"
-            "Не выдумывай курсы. Отвечай вежливо на русском, кратко."
+        system_prompt = base_prompt + (
+            "\nПо вашему запросу ничего не найдено. Предложи пользователю сбросить фильтры или изменить запрос.\n"
+            "Не выдумывай курсы. Отвечай вежливо на русском, кратко.\n"
+            "Пример ответа: {\"reply\": \"К сожалению, ничего не найдено. Попробуйте сбросить фильтры.\", \"show_recommendations\": false}"
         )
     else:
         courses_text = "\n".join(
             [f"- {c['name']} (цена: {c['final_price']:.2f} руб., релевантность: {c['probability']}%)"
              for c in recommended_courses[:10]]
         )
-        system_prompt = (
-            "Ты — дружелюбный ассистент по подбору курсов.\n"
-            f"Активные фильтры: {filters_text}\n\n"
-            "ТЫ ОБЯЗАН ИСПОЛЬЗОВАТЬ ТОЛЬКО КУРСЫ ИЗ ПРИВЕДЁННОГО НИЖЕ СПИСКА. НЕ ВЫДУМЫВАЙ ДРУГИЕ КУРСЫ.\n"
-            "ТЫ НЕ ДОЛЖЕН самостоятельно сбрасывать фильтры, если пользователь явно не сказал 'сбрось фильтры' или 'неважно по цене'.\n"
-            f"Список курсов:\n{courses_text}\n\n"
-            "Отвечай на русском, кратко."
+        system_prompt = base_prompt + (
+            "\nТЫ ОБЯЗАН ИСПОЛЬЗОВАТЬ ТОЛЬКО КУРСЫ ИЗ ПРИВЕДЁННОГО НИЖЕ СПИСКА. НЕ ВЫДУМЫВАЙ ДРУГИЕ КУРСЫ.\n"
+            "ТЫ НЕ ДОЛЖЕН самостоятельно сбрасывать фильтры.\n"
+            f"Список курсов:\n{courses_text}\n"
+            "Отвечай на русском, кратко.\n"
+            "Пример ответа: {\"reply\": \"Вот подходящие курсы:\", \"show_recommendations\": true}"
         )
 
     messages = [{"role": "system", "content": system_prompt}]
@@ -407,16 +424,36 @@ def generate_assistant_response(user_id: int, user_message: str, recommended_cou
             temperature=0.7,
             max_tokens=500
         )
-        return response.choices[0].message.content
+        content = response.choices[0].message.content.strip()
+        logger.info(f"Raw LLM response: {content[:200]}...")
+
+        # Очистка от markdown
+        if content.startswith("```json"):
+            content = content[7:]
+        if content.endswith("```"):
+            content = content[:-3]
+        content = content.strip()
+
+        # Поиск JSON в ответе (на случай, если LLM добавила пояснения)
+        import re
+        json_match = re.search(r'\{.*\}', content, re.DOTALL)
+        if json_match:
+            content = json_match.group(0)
+
+        data = json.loads(content)
+        reply = data.get("reply", "Извините, не удалось сформировать ответ.")
+        show_recs = data.get("show_recommendations", False)
+        logger.info(f"Generated reply (show_recs={show_recs}): {reply[:100]}...")
+        return reply, show_recs
     except Exception as e:
         logger.error(f"Ошибка генерации ответа: {e}")
         if no_results:
-            return "Извините, произошла ошибка. Попробуйте сбросить фильтры командой 'сбрось фильтры'."
+            return "Извините, произошла ошибка. Попробуйте сбросить фильтры командой 'сбрось фильтры'.", False
         else:
             fallback_reply = "Извините, произошла техническая ошибка. Вот рекомендованные курсы:\n"
             for c in recommended_courses[:5]:
                 fallback_reply += f"- {c['name']} – {c['final_price']:.2f} руб.\n"
-            return fallback_reply
+            return fallback_reply, True
 
 
 # ---------- Эндпоинты ----------
@@ -506,12 +543,22 @@ async def chat(request: ChatRequest):
 
     logger.info(f"Filtered {len(filtered)} courses, recommended {len(recommended)} courses")
 
-    # 7. Генерация ответа ассистента с учётом активных фильтров
-    assistant_reply = generate_assistant_response(user_id, user_text, recommended, updated_intent, ignore_price)
+    assistant_reply, show_recs = generate_assistant_response(
+        user_id, user_text, recommended, updated_intent, ignore_price
+    )
     context_store[user_id]["messages"].append({"role": "assistant", "content": assistant_reply})
 
-    # 8. Возвращаем рекомендации (все отранжированные)
-    return ChatResponse(reply=assistant_reply, recommendations=recommended[:3])  # топ-3 для фронта
+    # 8. Формируем рекомендации для фронтенда (только если show_recs == True)
+    if show_recs:
+        # Показываем топ-3 из отфильтрованных, если есть, иначе топ-3 по probability
+        if recommended:
+            recommendations_to_show = recommended[:3]
+        else:
+            recommendations_to_show = get_top_courses(all_courses, 3)
+    else:
+        recommendations_to_show = []
+
+    return ChatResponse(reply=assistant_reply, recommendations=recommendations_to_show)
 
 
 @app.get("/history/{user_id}")
