@@ -5,7 +5,7 @@
 
 ## Структура проекта
 
-```
+
 .
 ├── main.py                 # FastAPI-приложение
 ├── static/                 # Фронтенд (index.html, style.css, script.js)
@@ -16,7 +16,7 @@
 ├── docker-compose.yml
 ├── .dockerignore
 └── README.md
-```
+
 
 ## Требования
 
