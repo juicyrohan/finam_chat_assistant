@@ -26,7 +26,7 @@ USER appuser
 
 # Переменные окружения по умолчанию
 ENV DATA_PATH=/data/df.csv
-ENV LLM_MODEL=gpt-4o-mini
-ENV LLM_BASE_URL=https://api.openai.com/v1
+ENV LLM_MODEL=google/gemini-2.5-flash-lite
+ENV LLM_BASE_URL=https://openrouter.ai/api/v1
 
 CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
