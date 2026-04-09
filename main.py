@@ -6,7 +6,6 @@ from typing import Dict, List, Optional, Any
 from contextlib import asynccontextmanager
 
 import httpx
-from statistics import median
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
@@ -45,6 +44,9 @@ logger = logging.getLogger(__name__)
 
 DATA_PATH = os.getenv("DATA_PATH", "./data/df.csv")
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
+LLM_BASE_URL = os.getenv("LLM_BASE_URL")
+LLM_MODEL = os.getenv("LLM_MODEL")
+
 if not OPENROUTER_API_KEY:
     raise ValueError("Не задана переменная окружения OPENROUTER_API_KEY")
 
@@ -53,12 +55,12 @@ if not OPENROUTER_API_KEY:
 http_client = httpx.Client(verify=False)
 
 client = OpenAI(
-    base_url="https://openrouter.ai/api/v1",
+    base_url=LLM_BASE_URL,
     api_key=OPENROUTER_API_KEY,
     http_client=http_client,
     default_headers={
         "HTTP-Referer": "http://localhost:8000",
-        "X-OpenRouter-Title": "Course Assistant"
+        "X-OpenRouter-Title": "Finam Course Assistant"
     }
 )
 
@@ -330,7 +332,7 @@ def extract_intent(user_message: str) -> dict:
     """
     try:
         response = client.chat.completions.create(
-            model="google/gemini-2.5-flash-lite",
+            model=LLM_MODEL,
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_message}
@@ -419,7 +421,7 @@ def generate_assistant_response(user_id: int, user_message: str, recommended_cou
     messages.extend(last_history)
     try:
         response = client.chat.completions.create(
-            model="google/gemini-2.5-flash-lite",
+            model=LLM_MODEL,
             messages=messages,
             temperature=0.7,
             max_tokens=500
