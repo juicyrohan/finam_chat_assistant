@@ -42,7 +42,7 @@ CANONICAL_TOPICS = {
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-DATA_PATH = os.getenv("DATA_PATH", "./data/df.csv")
+DATA_PATH = os.getenv("DATA_PATH", "./data/df.csv")  # для запуска скрипта поменять на /data/df.csv
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
 LLM_BASE_URL = os.getenv("LLM_BASE_URL")
 LLM_MODEL = os.getenv("LLM_MODEL")

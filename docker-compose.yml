@@ -8,6 +8,6 @@ services:
     environment:
       - OPENROUTER_API_KEY=${OPENROUTER_API_KEY}
       - DATA_PATH=${DATA_PATH:-/data/df.csv}
-      - LLM_MODEL=${LLM_MODEL:-gpt-4o-mini}
-      - LLM_BASE_URL=${LLM_BASE_URL:-https://api.openai.com/v1}
+      - LLM_MODEL=${LLM_MODEL:-google/gemini-2.5-flash-lite}
+      - LLM_BASE_URL=${LLM_BASE_URL:-https://openrouter.ai/api/v1}
     restart: unless-stopped
