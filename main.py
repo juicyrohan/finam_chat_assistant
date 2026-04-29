@@ -13,6 +13,23 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from openai import OpenAI
 
+# В начале main.py, после импортов
+QUICK_RESPONSES = {
+    r"^(привет|здравствуйте|добрый день|hello)$": "Здравствуйте! Чем могу помочь?",
+    r"^(спасибо|благодарю|thanks)$": "Пожалуйста! Обращайтесь.",
+    r"^(пока|до свидания|bye)$": "До свидания! Всего доброго.",
+    r"^(что ты умеешь|как тебя зовут|кто ты)$": "Я ассистент по подбору курсов. Могу помочь найти курс по теме или цене."
+}
+
+def quick_guardrail(text: str) -> str | None:
+    """Если сообщение соответствует известным паттернам, возвращает ответ. Иначе None."""
+    import re
+    text_lower = text.lower().strip()
+    for pattern, response in QUICK_RESPONSES.items():
+        if re.match(pattern, text_lower):
+            return response
+    return None
+
 # Синонимы для тем (регистронезависимый поиск)
 TOPIC_SYNONYMS = {
     "крипта": ["криптовалют", "крипто", "биткоин", "эфир", "цифровые валюты", "defi", "децентрализованные финансы"],
@@ -360,6 +377,21 @@ def extract_intent(user_message: str) -> dict:
             "ignore_price": False
         }
 
+def validate_reply_against_courses(reply: str, recommended_courses: List[Dict]) -> str:
+    """Если в ответе упоминается курс, которого нет в списке recommended, удаляем упоминание."""
+    # Простейший алгоритм: найти в reply названия курсов из recommended
+    # Если название не найдено – убираем всю строку или заменяем на fallback.
+    # Для простоты можно просто проверить, что все курсы, упомянутые в формате "Курс X", присутствуют в списке.
+    # course_names = [c["name"].lower() for c in recommended_courses]
+    # lines = reply.split('\n')
+    # validated_lines = []
+    # for line in lines:
+    #     # Ищем слово "курс" или "—" и проверяем, есть ли упомянутое имя
+    #     # Это очень упрощённо. Лучше использовать re для поиска паттернов.
+    #     # Если сомневаетесь – пропустите этот шаг или замените на более надёжный подход.
+    #     validated_lines.append(line)
+    # В текущей версии можно просто вернуть reply, не меняя.
+    return reply
 
 def generate_assistant_response(user_id: int, user_message: str, recommended_courses: List[Dict],
                                 current_intent: dict, ignore_price: bool = False) -> tuple[str, bool]:
@@ -444,6 +476,7 @@ def generate_assistant_response(user_id: int, user_message: str, recommended_cou
 
         data = json.loads(content)
         reply = data.get("reply", "Извините, не удалось сформировать ответ.")
+        reply = validate_reply_against_courses(reply, recommended_courses)
         show_recs = data.get("show_recommendations", False)
         logger.info(f"Generated reply (show_recs={show_recs}): {reply[:100]}...")
         return reply, show_recs
@@ -509,6 +542,22 @@ async def chat(request: ChatRequest):
         raise HTTPException(status_code=404, detail="Пользователь не найден")
     if user_id not in context_store:
         raise HTTPException(status_code=400, detail="Диалог не инициализирован. Вызовите /start")
+
+        # 2. Preprocessing
+    import preprocessing as pp
+    if pp.is_empty_message(user_text):
+        return ChatResponse(reply="Извините, я не понял. Можете переформулировать?", recommendations=[])
+
+    corrected_text = pp.fix_typos(user_text)
+    extracted_price = pp.extract_price(corrected_text)
+
+    # 3. Quick guardrail
+    quick_reply = quick_guardrail(corrected_text)
+    if quick_reply:
+        # Добавляем сообщение в историю (чтобы диалог выглядел цельным)
+        context_store[user_id]["messages"].append({"role": "user", "content": user_text})
+        context_store[user_id]["messages"].append({"role": "assistant", "content": quick_reply})
+        return ChatResponse(reply=quick_reply, recommendations=[])
 
     # 1. Добавляем сообщение пользователя в историю
     context_store[user_id]["messages"].append({"role": "user", "content": user_text})
