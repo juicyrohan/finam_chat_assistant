@@ -135,7 +135,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
             // Отображаем приветственное сообщение ассистента
             if (data.reply) {
-                addMessage('assistant', data.reply);
+                addMessage('assistant', data.reply, data.recommendations);  // ← передаём рекомендации
             }
 
             // Фокус на поле ввода

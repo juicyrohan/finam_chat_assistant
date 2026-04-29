@@ -500,11 +500,13 @@ app.mount("/static", StaticFiles(directory="static"), name="static")
 async def get_index():
     return FileResponse("static/index.html")
 
+
 @app.post("/start")
 async def start_dialog(user_id: int = Query(...)):
     if user_id not in user_data:
         raise HTTPException(status_code=404, detail="Пользователь не найден")
-    # Новая структура: словарь с messages и intent
+
+    # Инициализация структуры диалога
     context_store[user_id] = {
         "messages": [],
         "intent": {
@@ -514,18 +516,24 @@ async def start_dialog(user_id: int = Query(...)):
             "last_reduction_step": None
         }
     }
-    top_courses = get_top_courses(user_data[user_id], 3)
-    greeting = "Привет! Я помогу подобрать курсы.\n"
-    if top_courses:
-        greeting += "Вот топ-3 курса, рекомендованных для вас:\n"
-        for idx, c in enumerate(top_courses, 1):
-            greeting += f"{idx}. {c['name']} – {c['final_price']:.2f} руб.\n"
-    else:
-        greeting += "К сожалению, для вас пока нет курсов."
-    # Добавляем сообщение ассистента в messages
-    context_store[user_id]["messages"].append({"role": "assistant", "content": greeting})
-    return {"reply": greeting}
 
+    # Топ‑3 курса по probability
+    top_courses = get_top_courses(user_data[user_id], 3)
+
+    # Текстовое приветствие
+    if top_courses:
+        greeting = "Привет! Я помогу подобрать курсы.\nВот топ-3 курса, рекомендованных для вас:"
+    else:
+        greeting = "Привет! Я помогу подобрать курсы.\nК сожалению, для вас пока нет курсов."
+
+    # Сохраняем сообщение ассистента в историю
+    context_store[user_id]["messages"].append({"role": "assistant", "content": greeting})
+
+    # Возвращаем и текст, и список рекомендаций для отображения карточек
+    return {
+        "reply": greeting,
+        "recommendations": top_courses
+    }
 
 @app.post("/chat", response_model=ChatResponse)
 async def chat(request: ChatRequest):
@@ -534,6 +542,7 @@ async def chat(request: ChatRequest):
     # Проверяем, не спрашивает ли пользователь о крайних значениях (игнорируем цену)
     ignore_price_keywords = ["самый дорогой", "самая дорогая", "максимальная цена", "дороже всего",
                              "самый дешёвый", "самая дешёвая", "минимальная цена", "дешевле всего"]
+    # ужна ли здесь лемматизцаия user_text
     ignore_price = any(kw in user_text.lower() for kw in ignore_price_keywords)
 
     if not user_text:
@@ -593,7 +602,7 @@ async def chat(request: ChatRequest):
         recommended = []   # Нет подходящих курсов – не подсовываем fallback
 
     logger.info(f"Filtered {len(filtered)} courses, recommended {len(recommended)} courses")
-
+    # а зечем мы всегда генерируем ответ если мы можем просто показать курсы - это ведь излишне - как будто надо генерировать ответ в том случае когда мы не уверены и хотим уточнить у пользотваеля чего он хочет
     assistant_reply, show_recs = generate_assistant_response(
         user_id, user_text, recommended, updated_intent, ignore_price
     )
